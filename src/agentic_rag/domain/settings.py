@@ -14,4 +14,5 @@ class Settings(BaseSettings):
     anthropic_model: str = "claude-sonnet-4-6"
     anthropic_max_tokens: int = 1024
     anthropic_temperature: float = 1.0
+    anthropic_thinking_budget_tokens: int = 1024
     system_prompt: str = "You are a helpful assistant."
