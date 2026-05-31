@@ -1,0 +1,197 @@
+ The agent loop, end to end
+
+  Open src/agentic_rag/service/agent.py. The whole "agent" is the for loop in run (lines 46-81). Everything else is plumbing around it. Let me trace one real request
+   — "What is 17*23?" — through it.
+
+  The one idea: the message list is the agent's memory
+
+  service/agent.py:41   messages: list[MessageParam] = [{"role": "user", "content": request.message}]
+
+  There is no hidden state. The agent's entire "mind" is this growing messages list. Each iteration sends the whole list to the model and appends what comes back.
+  The model is stateless; the list is the continuity. Hold onto that — it's the thing LangGraph will later dress up as "graph state."
+
+  Initial state:
+  [ {role: user, content: "What is 17*23?"} ]
+  
+  Iteration 1 — the model asks for a tool
+
+  Send. Line 47 makes the API call:
+  service/agent.py:47   response = self._client.create(SYSTEM_PROMPT, messages, self._registry.specs())
+  Three things go to the model: the system prompt (lines 20-26, tells it the three tools exist), the message list, and registry.specs() — the JSON schemas for
+  get_time / calculator / read_file (tools.py:106-114). The model now knows it has a calculator.
+  
+  Receive. The model decides it can't do arithmetic reliably itself, so instead of answering it returns a tool_use block and sets stop_reason="tool_use".The raw
+  response.content looks like:
+  [ ToolUseBlock(id="toolu_01ab", name="calculator", input={"expression": "17*23"}) ]
+  
+  Parse. Lines 48-50 pull this apart:
+  service/agent.py:48   assistant_text   = _extract_text(response)        -> None  (no text block this turn)
+  service/agent.py:49   tool_calls       = _extract_tool_calls(response)  -> [ToolCall(id="toolu_01ab", name="calculator", input={"expression":"17*23"})]
+  service/agent.py:50   usage            = token_usage_from(response.usage)
+  _extract_text (107-109) collects text blocks; _extract_tool_calls (112-120) collects tool_use blocks and — importantly — raises if the input isn't a dict (line
+  118), rather than silently passing garbage downstream.
+
+  Record the assistant turn verbatim. Line 51:
+  service/agent.py:51   messages.append({"role": "assistant", "content": response.content})
+  Note it appends response.content — the raw blocks, including the tool_use block. This matters: the tool result we're about to send refers back to
+  tool_use_id="toolu_01ab", so that id must already exist in the history. State now:
+  [ {user: "What is 17*23?"},
+    {assistant: [tool_use toolu_01ab calculator {"expression":"17*23"}]} ]
+
+  The decision point. Line 53 — this single if is the entire control flow of an agent:
+  service/agent.py:53   if response.stop_reason != "tool_use":
+  stop_reason is "tool_use" here, so we skip the terminal branch and go run the tool.
+
+  Dispatch. Line 66:
+  service/agent.py:66   tool_results = [self._dispatch_one(call) for call in tool_calls]
+  _dispatch_one (91-104) is where the actual Python runs:
+  service/agent.py:92    logger.info("tool call: ...")             # observability
+  service/agent.py:94    content = self._registry.dispatch("calculator", {"expression":"17*23"})
+  registry.dispatch (tools.py:116-119) looks the tool up by name and calls CalculatorTool.run, which validates input and runs _safe_eval("17*23") → 391.0→ returns
+  "391.0". Back in _dispatch_one, that becomes:
+  ToolResult(tool_use_id="toolu_01ab", name="calculator", content="391.0", is_error=False)
+  The try/except (93-102) is the safety net we tested: if the tool had raised, this returns is_error=True with the message instead of crashing the loop —the model
+  gets told it failed and can recover.
+
+  Feed the result back. Lines 67-72:
+  service/agent.py:67   messages.append({"role": "user", "content": [_tool_result_block(result)]})
+  Two things to notice. First, the tool result goes in as a user turn — that's the Anthropic protocol convention: tool outputs are framed as coming "fromthe user
+  side" of the conversation. Second, _tool_result_block (123-129) shapes it into the wire format the API expects, keyed by tool_use_id so the model can match result
+  to call. State now:
+  [ {user: "What is 17*23?"},
+    {assistant: [tool_use toolu_01ab ...]},
+    {user: [tool_result toolu_01ab "391.0"]} ]
+
+  Snapshot the step for the trace. Lines 73-80 record this iteration into steps — assistant text, the calls, the results, the usage. That's exactly what /agent
+  returns to you so you can see the loop, and what you assert on in the tests.
+
+  Loop back to the top.
+
+  Iteration 2 — the model answers
+
+  Line 47 fires again with the now-3-message list. The model sees 391.0 sitting in the history and this time just answers in prose:
+  response.content   = [ TextBlock("17 × 23 = 391") ]
+  response.stop_reason = "end_turn"
+  Now line 53's if is true (stop_reason != "tool_use"), so we take the terminal branch:
+  service/agent.py:54   stop_reason = "end_turn"
+  service/agent.py:55   answer = "17 × 23 = 391"
+  service/agent.py:56-63   append the final step (no tool calls)
+  service/agent.py:64   break
+  
+  After the loop, lines 83-89 sum the per-step usage and return the AgentResponse. Done — two model calls, one tool execution.
+
+  The two exits
+
+  The loop has exactly two ways out, and that's worth internalizing:
+
+  1. Model says it's finished — stop_reason != "tool_use" → break (line 64). Normal completion.
+  2. It never finishes — the for exhausts range(self._max_iterations) (line 46). Because stop_reason was initialized to "max_iterations" at line 44 and only
+  overwritten on a clean break, falling off the end naturally reports "max_iterations". That's the guard test you approved — no infinite loop, no runaway bill.
+
+  What this means, and what LangGraph will wrap
+
+  Step back and look at the shape:
+  Step back and look at the shape:
+
+          ┌─────────────────────────────────────────┐
+          │  call model with full message list       │  line 47
+
+          ┌─────────────────────────────────────────┐
+          │  call model with full message list       │  line 47
+          ┌─────────────────────────────────────────┐
+          │  call model with full message list       │  line 47
+          └───────────────────┬───────────────────────┘
+                              │
+                      stop_reason == "tool_use"?         line 53  ← the entire "agent" is this branch
+                              │
+                      stop_reason == "tool_use"?         line 53  ← the entire "agent" is this branch
+                      stop_reason == "tool_use"?         line 53  ← the entire "agent" is this branch
+                  ┌──────────yes──────────┐   └──no──► return answer   line 64,84
+                  ▼                        │
+                  ┌──────────yes──────────┐   └──no──► return answer   line 64,84
+                  ▼                        │
+          run tools, append tool_results  │   lines 66-72
+                  ▼                        │
+          run tools, append tool_results  │   lines 66-72
+          run tools, append tool_results  │   lines 66-72
+
+                              │
+                      stop_reason == "tool_use"?         line 53  ← the entire "agent" is this branch
+                  ┌──────────yes──────────┐   └──no──► return answer   line 64,84
+                  ▼                        │
+          run tools, append tool_results  │   lines 66-72
+                  └────────loop back───────┘   line 46
+
+  The loop has exactly two ways out, and that's worth internalizing:
+
+  1. Model says it's finished — stop_reason != "tool_use" → break (line 64). Normal completion.
+  2. It never finishes — the for exhausts range(self._max_iterations) (line 46). Because stop_reason was initialized to "max_iterations" at line 44 and only
+  overwritten on a clean break, falling off the end naturally reports "max_iterations". That's the guard test you approved — no infinite loop, no runawaybill.
+
+  What this means, and what LangGraph will wrap
+
+  The loop has exactly two ways out, and that's worth internalizing:
+
+  1. Model says it's finished — stop_reason != "tool_use" → break (line 64). Normal completion.
+  2. It never finishes — the for exhausts range(self._max_iterations) (line 46). Because stop_reason was initialized to "max_iterations" at line 44 and only
+  overwritten on a clean break, falling off the end naturally reports "max_iterations". That's the guard test you approved — no infinite loop, no runawaybill.
+
+  What this means, and what LangGraph will wrap
+
+  The two exits
+
+  The loop has exactly two ways out, and that's worth internalizing:
+
+  1. Model says it's finished — stop_reason != "tool_use" → break (line 64). Normal completion.
+  2. It never finishes — the for exhausts range(self._max_iterations) (line 46). Because stop_reason was initialized to "max_iterations" at line 44 and only
+  overwritten on a clean break, falling off the end naturally reports "max_iterations". That's the guard test you approved — no infinite loop, no runaway
+  /agent returns to you so you can see the loop, and what you assert on in the tests.
+
+  Loop back to the top.
+
+  Iteration 2 — the model answers
+
+  Line 47 fires again with the now-3-message list. The model sees 391.0 sitting in the history and this time just answers in prose:
+  response.content   = [ TextBlock("17 × 23 = 391") ]
+  response.stop_reason = "end_turn"
+  Now line 53's if is true (stop_reason != "tool_use"), so we take the terminal branch:
+  service/agent.py:54   stop_reason = "end_turn"
+  service/agent.py:55   answer = "17 × 23 = 391"
+  service/agent.py:56-63   append the final step (no tool calls)
+  service/agent.py:64   break
+
+  After the loop, lines 83-89 sum the per-step usage and return the AgentResponse. Done — two model calls, one tool execution.
+
+  The two exits
+
+  The loop has exactly two ways out, and that's worth internalizing:
+
+  1. Model says it's finished — stop_reason != "tool_use" → break (line 64). Normal completion.
+  2. It never finishes — the for exhausts range(self._max_iterations) (line 46). Because stop_reason was initialized to "max_iterations" at line 44 and
+  only overwritten on a clean break, falling off the end naturally reports "max_iterations". That's the guard test you approved — no infinite loop, no
+  runaway bill.
+
+  What this means, and what LangGraph will wrap
+
+  Step back and look at the shape:
+
+          ┌─────────────────────────────────────────┐
+          │  call model with full message list       │  line 47
+          └───────────────────┬───────────────────────┘
+                              │
+                      stop_reason == "tool_use"?         line 53  ← the entire "agent" is this branch
+                  ┌──────────yes──────────┐   └──no──► return answer   line 64,84
+                  ▼                        │
+          run tools, append tool_results  │   lines 66-72
+                  └────────loop back───────┘   line 46
+
+  That diamond — "did the model ask for a tool, or is it done?" — is the whole trick. Roughly 50 lines, no framework.
+
+  In Phase 3.5, LangGraph re-expresses this exact flow as an explicit state graph: the message list becomes graph state, "call model" and "run tools"
+  become nodes, and line 53's if becomes a conditional edge between them. It adds checkpointing (pause/resume), streaming hooks, and human-in-the-loop
+  pause points — but the control flow underneath is identical to what you just traced. Seeing it bare here is precisely what makes that comparison
+  meaningful: you'll be able to say exactly what the framework added and what it merely renamed.
+
+  Ready for the live demo (the calculator / get_time / read_file / multi-tool prompts) whenever you want — or ask follow-ups on any line above first.
+
+✻ Brewed for 1m 9s

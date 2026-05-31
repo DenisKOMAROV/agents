@@ -3,8 +3,9 @@ from typing import Any
 from anthropic import Anthropic
 from anthropic.types import MessageParam
 
-from agentic_rag.domain.classification import ClassifierRawResult, TokenUsage
+from agentic_rag.domain.classification import ClassifierRawResult
 from agentic_rag.domain.settings import Settings
+from agentic_rag.service.usage import token_usage_from
 
 
 class AnthropicClassifierClient:
@@ -76,14 +77,7 @@ class AnthropicClassifierClient:
             # Rule 12: surface the failure rather than returning empty data.
             raise RuntimeError("classifier did not return a tool_use block")
 
-        usage = TokenUsage(
-            input_tokens=response.usage.input_tokens,
-            output_tokens=response.usage.output_tokens,
-            cache_read_input_tokens=getattr(response.usage, "cache_read_input_tokens", 0) or 0,
-            cache_creation_input_tokens=getattr(response.usage, "cache_creation_input_tokens", 0)
-            or 0,
-            thinking_tokens=0,
-        )
+        usage = token_usage_from(response.usage)
 
         thinking_text = "\n".join(thinking_parts) if thinking_parts else None
         return ClassifierRawResult(

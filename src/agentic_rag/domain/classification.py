@@ -3,6 +3,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from agentic_rag.domain.usage import TokenUsage
+
 
 class TicketCategory(StrEnum):
     bug = "bug"
@@ -43,14 +45,6 @@ class ThinkingConfig(BaseModel):
 class ClassifyRequest(BaseModel):
     text: str = Field(min_length=1)
     thinking: ThinkingConfig = Field(default_factory=ThinkingConfig)
-
-
-class TokenUsage(BaseModel):
-    input_tokens: int
-    output_tokens: int
-    cache_read_input_tokens: int = 0
-    cache_creation_input_tokens: int = 0
-    thinking_tokens: int = 0
 
 
 class ClassifierRawResult(BaseModel):

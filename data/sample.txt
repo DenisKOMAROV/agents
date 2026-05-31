@@ -1,0 +1,7 @@
+agentic_rag sample document
+
+This file lives in the agent's sandboxed data root. The read_file tool can
+read it by the relative path "sample.txt". Files outside this directory are
+rejected by the FileRepository sandbox check.
+
+The capital of France is Paris.
