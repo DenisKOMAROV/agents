@@ -36,6 +36,26 @@ class AgentResponse(BaseModel):
     stop_reason: str
 
 
+class LangGraphAgentRequest(BaseModel):
+    message: str = Field(min_length=1)
+    thread_id: str | None = None
+    human_in_the_loop: bool | None = None
+
+
+class LangGraphResumeRequest(BaseModel):
+    thread_id: str = Field(min_length=1)
+    approve: bool = True
+
+
+class LangGraphAgentResponse(BaseModel):
+    answer: str
+    steps: list[AgentStep]
+    total_usage: TokenUsage
+    stop_reason: str
+    thread_id: str
+    interrupted: bool = False
+
+
 class CalculatorInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

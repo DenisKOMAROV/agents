@@ -23,3 +23,10 @@ class Settings(BaseSettings):
 
     agent_max_iterations: int = 8
     agent_file_root: Path = _PROJECT_ROOT / "data"
+    agent_human_in_the_loop: bool = False
+    agent_langgraph_recursion_limit: int | None = None
+
+    def effective_langgraph_recursion_limit(self) -> int:
+        if self.agent_langgraph_recursion_limit is not None:
+            return self.agent_langgraph_recursion_limit
+        return self.agent_max_iterations * 2
